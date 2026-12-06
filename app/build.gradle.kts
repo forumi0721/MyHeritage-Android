@@ -30,7 +30,7 @@ android {
     }
     defaultConfig {
         applicationId = "kr.stonecold.myheritage"
-        minSdk = 33
+        minSdk = 30
         targetSdk = 37
         versionCode = computedVersionCode
         versionName = appVersion

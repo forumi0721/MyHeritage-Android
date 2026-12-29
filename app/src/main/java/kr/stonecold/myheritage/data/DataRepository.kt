@@ -2,6 +2,8 @@ package kr.stonecold.myheritage.data
 
 import android.content.Context
 import android.net.Uri
+import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -69,12 +71,12 @@ interface DataRepository {
 }
 
 class DefaultDataRepository(private val context: Context) : DataRepository {
-    private val database = MyHeritageDatabase.getDatabase(context)
-    private val individualDao = database.individualDao()
-    private val familyDao = database.familyDao()
-    private val factDao = database.factDao()
-    private val noteDao = database.noteDao()
-    private val resourceDao = database.resourceDao()
+    private val database get() = MyHeritageDatabase.getDatabase(context)
+    private val individualDao get() = database.individualDao()
+    private val familyDao get() = database.familyDao()
+    private val factDao get() = database.factDao()
+    private val noteDao get() = database.noteDao()
+    private val resourceDao get() = database.resourceDao()
 
     // Individual
     override fun getAllIndividuals(): Flow<List<IndividualEntity>> = individualDao.getAllByName()
@@ -158,36 +160,8 @@ class DefaultDataRepository(private val context: Context) : DataRepository {
     }
 
     override fun restoreDatabase(): Boolean {
-        val backupDir = context.getExternalFilesDir("backup") ?: return false
-        val backupFile = File(backupDir, "myHeritage_backup.db")
-        if (!backupFile.exists() || !backupFile.canRead()) return false
-
-        val dbFile = context.getDatabasePath("myHeritage.db")
-
-        return try {
-            // 1. 싱글톤 클로즈 및 해제
-            MyHeritageDatabase.resetDatabase()
-
-            // 2. 잔존하는 저널 파일(-wal, -shm) 물리 삭제
-            val walFile = File(dbFile.path + "-wal")
-            val shmFile = File(dbFile.path + "-shm")
-            if (walFile.exists()) walFile.delete()
-            if (shmFile.exists()) shmFile.delete()
-            if (dbFile.exists()) {
-                dbFile.delete()
-            }
-
-            // 3. 복사 덮어쓰기
-            copyFile(backupFile, dbFile)
-
-            // 4. 새로운 데이터베이스 커넥션 기동
-            MyHeritageDatabase.getDatabase(context)
-            notifyWidgetUpdate()
-            true
-        } catch (e: IOException) {
-            e.printStackTrace()
-            false
-        }
+        val file = context.getExternalFilesDir("backup")?.resolve("myHeritage_backup.db") ?: return false
+        return try { file.inputStream().use { restoreFromStream(it) } } catch (_: Exception) { false }
     }
 
     override fun backupDatabaseToUri(uri: Uri): Boolean {
@@ -198,7 +172,8 @@ class DefaultDataRepository(private val context: Context) : DataRepository {
         if (!dbFile.exists()) return false
 
         return try {
-            context.contentResolver.openOutputStream(uri)?.use { outputStream ->
+            val stream = context.contentResolver.openOutputStream(uri) ?: return false
+            stream.use { outputStream ->
                 FileInputStream(dbFile).use { inputStream ->
                     val buffer = ByteArray(1024)
                     var bytesRead: Int
@@ -214,39 +189,75 @@ class DefaultDataRepository(private val context: Context) : DataRepository {
         }
     }
 
-    override fun restoreDatabaseFromUri(uri: Uri): Boolean {
+    override fun restoreDatabaseFromUri(uri: Uri): Boolean = try {
+        val stream = context.contentResolver.openInputStream(uri) ?: return false
+        stream.use { restoreFromStream(it) }
+    } catch (_: Exception) { false }
+
+    private fun restoreFromStream(input: java.io.InputStream): Boolean {
         val dbFile = context.getDatabasePath("myHeritage.db")
-        return try {
-            // 1. 싱글톤 클로즈 및 해제
-            MyHeritageDatabase.resetDatabase()
-
-            // 2. 잔존하는 저널 파일(-wal, -shm) 물리 삭제
-            val walFile = File(dbFile.path + "-wal")
-            val shmFile = File(dbFile.path + "-shm")
-            if (walFile.exists()) walFile.delete()
-            if (shmFile.exists()) shmFile.delete()
-            if (dbFile.exists()) {
-                dbFile.delete()
-            }
-
-            // 3. 복사 덮어쓰기
-            context.contentResolver.openInputStream(uri)?.use { inputStream ->
-                FileOutputStream(dbFile).use { outputStream ->
-                    val buffer = ByteArray(1024)
-                    var bytesRead: Int
-                    while (inputStream.read(buffer).also { bytesRead = it } > 0) {
-                        outputStream.write(buffer, 0, bytesRead)
-                    }
+        val parent = dbFile.parentFile ?: return false
+        if (!parent.exists() && !parent.mkdirs()) return false
+        val staged = File.createTempFile("heritage-restore-", ".db", parent)
+        val previous = File(parent, "heritage-before-restore.db")
+        try {
+            staged.outputStream().use { output ->
+                val buffer = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    require(total <= 256L * 1024 * 1024) { "Backup is too large" }
+                    output.write(buffer, 0, count)
                 }
+                output.fd.sync()
             }
-
-            // 4. 새로운 데이터베이스 커넥션 기동
-            MyHeritageDatabase.getDatabase(context)
-            notifyWidgetUpdate()
-            true
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false
+            // Reject corrupt, foreign and unsupported databases before touching the live database.
+            SQLiteDatabase.openDatabase(staged.path, null, SQLiteDatabase.OPEN_READONLY).use { sqlite ->
+                sqlite.rawQuery("PRAGMA quick_check", null).use { check(it.moveToFirst() && it.getString(0) == "ok") }
+                sqlite.rawQuery("PRAGMA user_version", null).use { check(it.moveToFirst() && it.getInt(0) in 3..4) }
+            }
+            val validation = Room.databaseBuilder(context.applicationContext, MyHeritageDatabase::class.java, staged.name)
+                .addMigrations(MyHeritageDatabase.MIGRATION_3_4)
+                .build()
+            try {
+                val db = validation.openHelper.writableDatabase
+                db.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
+                    check(cursor.moveToFirst() && cursor.getInt(0) == 0)
+                }
+            } finally { validation.close() }
+            // Never overwrite a previous recovery copy if one exists.
+            check(!previous.exists()) { "Previous recovery copy exists" }
+            database.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { cursor ->
+                check(cursor.moveToFirst() && cursor.getInt(0) == 0)
+            }
+            MyHeritageDatabase.resetDatabase()
+            var movedOriginal = false
+            try {
+                if (dbFile.exists()) {
+                    check(dbFile.renameTo(previous))
+                    movedOriginal = true
+                }
+                check(staged.renameTo(dbFile))
+                MyHeritageDatabase.getDatabase(context).openHelper.writableDatabase
+                notifyWidgetUpdate()
+                if (movedOriginal) previous.delete()
+            } catch (e: Exception) {
+                MyHeritageDatabase.resetDatabase()
+                if (movedOriginal) {
+                    dbFile.delete()
+                    check(previous.renameTo(dbFile)) { "Recovery copy remains at ${previous.path}" }
+                }
+                throw e
+            }
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            staged.delete()
+            File(staged.path + "-wal").delete()
+            File(staged.path + "-shm").delete()
         }
     }
 

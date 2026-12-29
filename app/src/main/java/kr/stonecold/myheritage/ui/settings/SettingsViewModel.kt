@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class SettingsViewModel(private val repository: DataRepository) : ViewModel() {
 
@@ -17,7 +19,7 @@ class SettingsViewModel(private val repository: DataRepository) : ViewModel() {
     fun backupData() {
         viewModelScope.launch {
             _uiState.value = SettingsUiState.Loading
-            val success = repository.backupDatabase()
+            val success = withContext(Dispatchers.IO) { repository.backupDatabase() }
             _uiState.value = if (success) {
                 SettingsUiState.Success("데이터 백업이 성공적으로 완료되었습니다.")
             } else {
@@ -29,7 +31,7 @@ class SettingsViewModel(private val repository: DataRepository) : ViewModel() {
     fun restoreData() {
         viewModelScope.launch {
             _uiState.value = SettingsUiState.Loading
-            val success = repository.restoreDatabase()
+            val success = withContext(Dispatchers.IO) { repository.restoreDatabase() }
             _uiState.value = if (success) {
                 SettingsUiState.Success("데이터 복원이 완료되었습니다. 앱의 화면을 다시 불러옵니다.")
             } else {
@@ -41,7 +43,7 @@ class SettingsViewModel(private val repository: DataRepository) : ViewModel() {
     fun backupDataToUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.value = SettingsUiState.Loading
-            val success = repository.backupDatabaseToUri(uri)
+            val success = withContext(Dispatchers.IO) { repository.backupDatabaseToUri(uri) }
             _uiState.value = if (success) {
                 SettingsUiState.Success("선택한 경로에 백업 파일이 성공적으로 저장되었습니다.")
             } else {
@@ -53,7 +55,7 @@ class SettingsViewModel(private val repository: DataRepository) : ViewModel() {
     fun restoreDataFromUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.value = SettingsUiState.Loading
-            val success = repository.restoreDatabaseFromUri(uri)
+            val success = withContext(Dispatchers.IO) { repository.restoreDatabaseFromUri(uri) }
             _uiState.value = if (success) {
                 SettingsUiState.Success("선택한 백업 파일로부터 복원이 완료되었습니다.")
             } else {
